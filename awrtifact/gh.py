@@ -33,28 +33,78 @@ class GhError(RuntimeError):
     """A gh invocation failed — message carries gh's stderr."""
 
 
-# The public model/repo mirror. Brand, Discord, sticker, emoji and soundboard
-# packs are product deliverables, never mirror content: on 2026-11-13/14 two
-# Discord packs were released here and the owner had them deleted (11-17).
+# The public model mirror. Aitherium/aitherkvcache is STRICTLY for model
+# weights (and its own library releases). Company deliverables, media, films,
+# preview/content/brand/Discord packs, and shop zips belong in the private
+# Aitherium/aither-artifacts repo (owner 2026-11-17, hardened 2026-11-29).
 PUBLIC_MIRROR_REPOS = frozenset({"aitherium/aitherkvcache"})
-_PACK_WORDS = ("discord", "sticker", "emoji", "soundboard", "expression-pack")
+PRIVATE_ARTIFACTS_REPO = "Aitherium/aither-artifacts"
+_NON_MODEL_WORDS = (
+    "discord",
+    "sticker",
+    "emoji",
+    "soundboard",
+    "expression-pack",
+    "eusyra",
+    "preview-pack",
+    "content-pack",
+    "brand-pack",
+    "site-media",
+    "land-siting",
+    "showcase",
+    "mdm-film",
+    "vibe-coded",
+    "household-mesh",
+    "aitherium-family",
+    "every-device-is-compute",
+    "shop-",
+    "poster",
+)
+_NON_MODEL_EXTS = frozenset({
+    ".mp4", ".mov", ".mkv", ".webm", ".avi",
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".psd",
+    ".srt", ".vtt",
+    ".mp3", ".wav", ".flac", ".ogg",
+    ".pdf", ".docx", ".pptx", ".xlsx",
+    ".zip", ".exe", ".dmg", ".pkg", ".msi", ".apk",
+})
 
 
 class PublicMirrorRefusedError(GhError):
-    """A brand/Discord pack was aimed at the public mirror repo."""
+    """A non-model artifact was aimed at the public model-only mirror repo."""
+
+
+def _strip_chunk_suffixes(filename: str) -> str:
+    """Strip awrtifact chunk/manifest suffixes to inspect the underlying asset ext."""
+    low = filename.lower()
+    if low.endswith(".manifest.json"):
+        low = low[: -len(".manifest.json")]
+    elif low.endswith(".sha256"):
+        low = low[: -len(".sha256")]
+    head, sep, tail = low.rpartition(".part")
+    if sep and tail.isdigit():
+        low = head
+    return low
 
 
 def refuse_pack_on_public_mirror(repo: str, *names: str) -> None:
-    """Raise if ``repo`` is the public mirror and any name looks like a pack."""
+    """Raise if ``repo`` is the public model mirror and any name is non-model."""
     if repo.strip().lower() not in PUBLIC_MIRROR_REPOS:
         return
     for name in names:
-        low = os.path.basename(str(name)).lower()
-        hit = next((w for w in _PACK_WORDS if w in low), None)
+        base = os.path.basename(str(name)).lower()
+        hit = next((w for w in _NON_MODEL_WORDS if w in base), None)
         if hit:
             raise PublicMirrorRefusedError(
-                f"refused: {name!r} ({hit!r}) is a pack, and {repo} is the PUBLIC "
-                "model mirror. Ship packs through their product channel instead."
+                f"refused: {name!r} ({hit!r}) is not a model weight, and {repo} is the "
+                f"PUBLIC model-only mirror. Use {PRIVATE_ARTIFACTS_REPO} (private) instead."
+            )
+        underlying = _strip_chunk_suffixes(base)
+        _, ext = os.path.splitext(underlying)
+        if ext in _NON_MODEL_EXTS:
+            raise PublicMirrorRefusedError(
+                f"refused: {name!r} (extension {ext!r}) is not a model weight, and {repo} "
+                f"is the PUBLIC model-only mirror. Use {PRIVATE_ARTIFACTS_REPO} (private) instead."
             )
 
 
