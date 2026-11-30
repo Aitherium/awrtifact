@@ -95,3 +95,76 @@ def test_missing_asset_is_a_refusal_not_an_empty_dir(server, tmp_path):
     rc = cli.main(["fetch", "nope.json", "--url", server, "--out", str(tmp_path),
                    "--lock", str(tmp_path / "lock.json")])
     assert rc != 0
+
+
+def test_fetch_manifest_direct_pwrite_and_retry(tmp_path):
+    """Parallel pwrite assembles shards directly into final file, retries truncated shard."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    shards = [bytes([i + 1]) * (64 * 1024 + i * 137) for i in range(5)]
+    whole = b"".join(shards)
+    manifest = {
+        "name": "model.gguf",
+        "total": len(whole),
+        "sha256": hashlib.sha256(whole).hexdigest(),
+        "parts": [
+            {
+                "name": f"model.gguf.part{i}",
+                "size": len(s),
+                "sha256": hashlib.sha256(s).hexdigest(),
+            }
+            for i, s in enumerate(shards)
+        ],
+    }
+    shard_map = {f"model.gguf.part{i}": s for i, s in enumerate(shards)}
+    part2_hits = {"n": 0}
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            name = self.path.lstrip("/")
+            if name not in shard_map:
+                self.send_response(404)
+                self.end_headers()
+                return
+            data = shard_map[name]
+            if name == "model.gguf.part2":
+                with lock:
+                    part2_hits["n"] += 1
+                    first = part2_hits["n"] == 1
+                if first:
+                    data = data[:1234]  # simulate truncated shard on attempt 1
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        out_dir = tmp_path / "out"
+        r = fetch_mod.fetch_manifest_direct(
+            manifest, f"http://127.0.0.1:{port}", out_dir, workers=4
+        )
+        assert r["status"] == "fetched"
+        assert r["bytes"] == len(whole)
+        assert r["parts_fetched"] == 5
+        assert part2_hits["n"] == 2  # retried truncated part2 inline
+        assert (out_dir / "model.gguf").read_bytes() == whole
+        assert not (out_dir / "model.gguf.parts-done.json").exists()
+        assert not (out_dir / "parts").exists()
+
+        # Second call is an instant up-to-date no-op
+        r2 = fetch_mod.fetch_manifest_direct(
+            manifest, f"http://127.0.0.1:{port}", out_dir, workers=4
+        )
+        assert r2["status"] == "up-to-date"
+        assert r2["parts_fetched"] == 0
+    finally:
+        srv.shutdown()

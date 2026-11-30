@@ -23,12 +23,16 @@ MAX_STALLS is the real stop condition: attempts that make no progress.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
+import os
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Callable
 
 CHUNK = 8 * 1024 * 1024
 MAX_ATTEMPTS = 200
@@ -184,3 +188,153 @@ def fetch(
         lock[name] = {"sha256": got, "bytes": last}
     _save_lock(lock_path, lock)
     return {"path": str(dest), "bytes": last, "sha256": got, "status": "fetched"}
+
+
+def fetch_manifest_direct(
+    manifest: dict,
+    base_url: str,
+    dest_dir: Path,
+    workers: int = 8,
+    lockfile: Path | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+) -> dict:
+    """Download a sharded manifest directly into the final assembled file via pwrite.
+
+    No intermediate `parts/` directory, no 2x disk headroom, no separate verify
+    pass, and zero post-download stitch wait:
+      1. Pre-allocate `dest_dir / manifest["name"]` to the exact total size.
+      2. Download up to `workers` parts in parallel, hashing each chunk inline
+         and writing directly to `[offset, offset + size)` via `os.pwrite`.
+      3. Verify exact byte count + per-part SHA-256 immediately as each part
+         finishes; retry only that part on truncation or hash mismatch.
+      4. Track verified parts in `<name>.parts-done.json` so interrupted runs
+         resume at part granularity.
+    """
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    name = manifest["name"]
+    parts = manifest["parts"]
+    dest = dest_dir / name
+    state_path = dest_dir / f"{name}.parts-done.json"
+    lock_path = Path(lockfile) if lockfile else dest_dir / "awrtifact.lock.json"
+
+    # Compute exact byte offsets for every shard upfront.
+    plan: list[tuple[int, dict, int]] = []
+    offset = 0
+    for idx, part in enumerate(parts):
+        sz = int(part["size"])
+        plan.append((idx, part, offset))
+        offset += sz
+    total = offset
+
+    # Load resumable verified-part map only if target file already has exact size.
+    done: dict[str, str] = {}
+    if dest.is_file() and dest.stat().st_size == total and state_path.is_file():
+        done = _load_lock(state_path)
+    elif dest.is_file() and dest.stat().st_size == total and not state_path.is_file():
+        lock = _load_lock(lock_path)
+        known = lock.get(name)
+        if known and known.get("sha256") == manifest.get("sha256") and known.get("bytes") == total:
+            return {
+                "path": str(dest),
+                "bytes": total,
+                "sha256": manifest.get("sha256", ""),
+                "status": "up-to-date",
+                "parts_fetched": 0,
+                "parts_reused": len(parts),
+            }
+
+    # Pre-allocate the single output file (O_RDWR | O_CREAT, never O_TRUNC so resumes keep verified slices).
+    fd = os.open(str(dest), os.O_RDWR | os.O_CREAT, 0o666)
+    state_lock = threading.Lock()
+    reused = 0
+    fetched = 0
+    completed_count = 0
+    base = base_url.rstrip("/")
+
+    try:
+        cur_size = os.fstat(fd).st_size
+        if cur_size != total:
+            os.ftruncate(fd, total)
+            done = {}
+
+        todo: list[tuple[int, dict, int]] = []
+        for idx, part, part_off in plan:
+            if done.get(part["name"]) == part["sha256"].lower():
+                reused += 1
+                completed_count += 1
+            else:
+                todo.append((idx, part, part_off))
+
+        def _fetch_one(item: tuple[int, dict, int]) -> str:
+            _idx, part, part_off = item
+            pname = part["name"]
+            expected_size = int(part["size"])
+            expected_sha = str(part["sha256"]).lower()
+            url = f"{base}/{urllib.parse.quote(pname)}"
+            last_err = ""
+            for _attempt in range(1, MAX_STALLS + 2):
+                req = urllib.request.Request(url, headers={"User-Agent": UA})
+                h = hashlib.sha256()
+                written = 0
+                try:
+                    with urllib.request.urlopen(req, timeout=60) as resp:  # noqa: S310
+                        while True:
+                            chunk = resp.read(CHUNK)
+                            if not chunk:
+                                break
+                            if written + len(chunk) > expected_size:
+                                raise FetchError(
+                                    f"{pname}: exceeded expected {expected_size} bytes"
+                                )
+                            h.update(chunk)
+                            # Write directly to exact byte offset in final file.
+                            view = memoryview(chunk)
+                            pos = 0
+                            while pos < len(view):
+                                n = os.pwrite(fd, view[pos:], part_off + written + pos)
+                                if n <= 0:
+                                    raise OSError(f"short pwrite on {pname}")
+                                pos += n
+                            written += len(chunk)
+                except (urllib.error.URLError, OSError, FetchError) as exc:
+                    last_err = str(exc)
+                    continue
+                got_sha = h.hexdigest().lower()
+                if written != expected_size:
+                    last_err = f"{pname}: size {written} != {expected_size}"
+                    continue
+                if got_sha != expected_sha:
+                    last_err = f"{pname}: sha256 {got_sha[:16]}… != {expected_sha[:16]}…"
+                    continue
+                with state_lock:
+                    done[pname] = got_sha
+                    _save_lock(state_path, done)
+                return pname
+            raise FetchError(f"failed part {pname} after retries: {last_err}")
+
+        if todo:
+            with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+                futs = [pool.submit(_fetch_one, item) for item in todo]
+                for fut in as_completed(futs):
+                    pname = fut.result()
+                    fetched += 1
+                    completed_count += 1
+                    if progress_cb:
+                        progress_cb(completed_count, len(parts), pname)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+    state_path.unlink(missing_ok=True)
+    lock = _load_lock(lock_path)
+    lock[name] = {"sha256": manifest.get("sha256", ""), "bytes": total}
+    _save_lock(lock_path, lock)
+    return {
+        "path": str(dest),
+        "bytes": total,
+        "sha256": manifest.get("sha256", ""),
+        "status": "fetched" if fetched else "up-to-date",
+        "parts_fetched": fetched,
+        "parts_reused": reused,
+    }

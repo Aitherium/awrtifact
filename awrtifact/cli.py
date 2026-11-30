@@ -138,11 +138,26 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 def _cmd_fetch(args: argparse.Namespace) -> int:
     try:
-        result = fetch_mod.fetch(
-            args.name, args.url, Path(args.out),
-            expected=args.expected, lockfile=Path(args.lock) if args.lock else None,
-            verify_only=args.verify_only,
-        )
+        if args.manifest:
+            m = manifest_mod.load(Path(args.manifest))
+            result = fetch_mod.fetch_manifest_direct(
+                m,
+                args.url,
+                Path(args.out),
+                workers=args.workers,
+                lockfile=Path(args.lock) if args.lock else None,
+                progress_cb=lambda done, total, pname: print(
+                    f"  [{done}/{total}] verified+written {pname}", file=sys.stderr
+                ),
+            )
+        else:
+            if not args.name:
+                return _die("name is required unless --manifest is provided", 2)
+            result = fetch_mod.fetch(
+                args.name, args.url, Path(args.out),
+                expected=args.expected, lockfile=Path(args.lock) if args.lock else None,
+                verify_only=args.verify_only,
+            )
     except (ValueError, OSError, fetch_mod.FetchError) as exc:
         return _die(str(exc), 1)
     print(f"{result['status']}: {result['path']} ({result['bytes']} bytes, "
@@ -370,10 +385,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=_cmd_promote)
 
-    p = sub.add_parser("fetch", help="resumable, verified download")
-    p.add_argument("name")
+    p = sub.add_parser("fetch", help="resumable, verified download (direct pwrite with --manifest)")
+    p.add_argument("name", nargs="?", default=None)
     p.add_argument("--url", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--manifest", help="manifest JSON for zero-stitch parallel pwrite assembly")
+    p.add_argument("--workers", type=int, default=8, help="parallel shard workers (default 8)")
     p.add_argument("--expected", type=int)
     p.add_argument("--lock")
     p.add_argument("--verify-only", action="store_true")
