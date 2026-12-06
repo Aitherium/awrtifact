@@ -131,7 +131,15 @@ async function serveChunked(request, spec, name) {
   const status = hasRange ? 206 : 200;
   if (request.method === 'HEAD') return new Response(null, { status, headers });
 
-  const { readable, writable } = new TransformStream();
+  // FixedLengthStream, not a bare TransformStream: Cloudflare DROPS the Content-Length header
+  // from a streamed body of unknown length (HEAD said 2571373856, the GET carried none, measured
+  // 2026-12-05), so a stitched multi-part stream cut by a runtime limit ended as a clean 200 with
+  // fewer bytes and curl/wget/'Save as' exited 0 on a corrupt GGUF. FixedLengthStream makes the
+  // runtime SEND the promised length and refuse to close short, so a truncation is a visible
+  // transfer error. TransformStream stays as the fallback for runtimes without it.
+  const { readable, writable } = typeof FixedLengthStream === 'function'
+    ? new FixedLengthStream(contentLength)
+    : new TransformStream();
   (async () => {
     const writer = writable.getWriter();
     try {
@@ -142,12 +150,7 @@ async function serveChunked(request, spec, name) {
         if (partStart > end) break;
         const subStart = Math.max(0, start - partStart);
         const subEnd = Math.min(part.size - 1, end - partStart);
-        await streamUpstream(
-          spec.upstream + part.name,
-          { Range: `bytes=${subStart}-${subEnd}` },
-          writer,
-          part.name,
-        );
+        await pumpChunkedPart(spec.upstream + part.name, subStart, subEnd, part.size, writer, part.name);
         partStart += part.size;
       }
       await writer.close();
@@ -156,6 +159,25 @@ async function serveChunked(request, spec, name) {
     }
   })();
   return new Response(readable, { status, headers });
+}
+
+// Write bytes [subStart, subEnd] of ONE upstream part into the writer, RESUMING from the byte
+// reached when the upstream stream ends early. serveChunked used to hand each part to
+// streamUpstream, which retries only an empty/failed FIRST chunk: a part body that died
+// mid-stream closed CLEANLY, so the stitched response ended short (AitherBits-4B-v2 plain GET:
+// 2.04-2.09 GB of 2,571,373,856, curl exit 0 — verifier #566; after FixedLengthStream the same
+// cut surfaced as curl 92 at 2.42 GB). pumpResumable is the mechanism serveResumable already
+// proved for single-asset mirrors (Range re-fetch from `offset`, only a 206 that starts there is
+// spliced in, bounded stalls/fetches) and it returns only when EVERY byte was written.
+async function pumpChunkedPart(url, subStart, subEnd, partSize, writer, what) {
+  let first = null;
+  try {
+    const resp = await fetch(url, { headers: { Range: 'bytes=' + subStart + '-' + subEnd }, redirect: 'follow' });
+    const cr = resp.status === 206 ? parseContentRange(resp.headers.get('Content-Range')) : null;
+    if (cr && cr.start === subStart && cr.total === partSize) first = resp;
+    else if (resp.body) { try { await resp.body.cancel(); } catch (_) { /* nothing to drain */ } }
+  } catch (_e) { /* the pump's own resume loop re-fetches */ }
+  await pumpResumable(url, first, { start: subStart, end: subEnd, total: partSize }, writer, what);
 }
 
 // Stream one upstream body into the writer, RETRYING an EMPTY body. A
