@@ -341,7 +341,12 @@ def build_parser() -> argparse.ArgumentParser:
         "and fetch them back byte-verified.",
     )
     parser.add_argument("--version", action="version", version=__version__)
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="run the offline split/manifest/verify self-test and exit",
+    )
+    sub = parser.add_subparsers(dest="command", required=False)
 
     p = sub.add_parser("split", help="split a file into .partN slices + manifest")
     p.add_argument("file")
@@ -715,7 +720,13 @@ def main(argv: list[str] | None = None) -> int:
         _sv = locals().get("argv")
         if _aw_state.cli_banner(_sv if _sv is not None else __import__("sys").argv[1:]):
             return 0
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "self_test", False):
+        from . import _selftest
+        return _selftest.run()
+    if not getattr(args, "command", None):
+        parser.error("the following arguments are required: command")
     try:
         return args.func(args)
     except KeyboardInterrupt:

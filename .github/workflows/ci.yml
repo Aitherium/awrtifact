@@ -24,12 +24,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: install
-        run: python -m pip install -e .
+        run: python -m pip install -e ".[spec,crypto,archive]"
       - name: import smoke
         shell: bash
         run: |
           set -e
-          awrtifact --version >/dev/null 2>&1 || python -c "import awrtifact"
+          awrtifact --version
+          awrtifact --self-test
       # R2 bootstrap: the awrtifact worker binds WEIGHTS -> aither-artifacts and
       # the bucket must EXIST or wrangler deploy fails (measured 2026-08-27).
       # This repo has no CF secrets of its own, so CLOUDFLARE_* resolve to the

@@ -226,8 +226,9 @@ def test_deployed_spec_denies_the_whole_excluded_territory():
     """The REAL spec, not a fixture: removing any excluded code from the deployed
     list must fail here, because the tests above only exercise the template."""
     from pathlib import Path
-    real = Path(__file__).resolve().parents[4] / ".DEPLOYMENT/workers/awrtifact/awrtifact.yaml"
-    if not real.is_file():
+    parents = Path(__file__).resolve().parents
+    real = (parents[4] / ".DEPLOYMENT/workers/awrtifact/awrtifact.yaml") if len(parents) > 4 else None
+    if real is None or not real.is_file():
         pytest.skip("not inside the AitherOS monorepo")
     sets = spec_mod.r2_sets(spec_mod.load(real))
     hy = sets.get("hunyuan3d-2.1")

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.0 (2026-12-08)
+
+First stable 1.0.0 release:
+
+- Added `awrtifact --self-test` (and `awrtifact._selftest`) running an offline
+  split/manifest/verify/tamper-detection round-trip check.
+- Fixed Windows compatibility in `fetch_manifest_direct` (`os.O_BINARY` +
+  locked `lseek`/`write` fallback when `os.pwrite` is unavailable).
+- CI and PyPI release workflows now install `.[spec,crypto,archive]` and verify
+  `--version`, `--self-test`, and the full test suite across Linux (3.10/3.12)
+  and Windows (3.12).
+- Consolidates 0.2.0–0.8.0 capabilities: `fetch-set`, `promote`,
+  `provision-repo`, `companion-backup`/`companion-restore`,
+  `seal-archive`/`unseal-restore`/`archive-keygen`, `strata-push`/`strata-fetch`,
+  and direct parallel sharded fetch assembly.
+
 ## 0.1.0 (2026-08-27)
 
 First public release. The deliberate chunk-and-release loop:

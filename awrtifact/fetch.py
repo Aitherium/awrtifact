@@ -245,7 +245,11 @@ def fetch_manifest_direct(
             }
 
     # Pre-allocate the single output file (O_RDWR | O_CREAT, never O_TRUNC so resumes keep verified slices).
-    fd = os.open(str(dest), os.O_RDWR | os.O_CREAT, 0o666)
+    # O_BINARY is required on Windows to prevent CRLF text-mode translation.
+    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(dest), open_flags, 0o666)
+    has_pwrite = hasattr(os, "pwrite")
+    write_lock = threading.Lock()
     state_lock = threading.Lock()
     reused = 0
     fetched = 0
@@ -292,7 +296,13 @@ def fetch_manifest_direct(
                             view = memoryview(chunk)
                             pos = 0
                             while pos < len(view):
-                                n = os.pwrite(fd, view[pos:], part_off + written + pos)
+                                target_off = part_off + written + pos
+                                if has_pwrite:
+                                    n = os.pwrite(fd, view[pos:], target_off)
+                                else:
+                                    with write_lock:
+                                        os.lseek(fd, target_off, os.SEEK_SET)
+                                        n = os.write(fd, view[pos:])
                                 if n <= 0:
                                     raise OSError(f"short pwrite on {pname}")
                                 pos += n

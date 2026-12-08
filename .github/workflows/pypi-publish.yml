@@ -18,7 +18,7 @@ jobs:
       - name: Install package + test tools
         run: |
           pip install build
-          pip install -e .
+          pip install -e ".[spec,crypto,archive]"
           pip install pytest
       - name: Run the test suite before publishing
         run: python -m pytest tests/ -q
