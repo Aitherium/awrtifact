@@ -79,6 +79,9 @@ function contentTypeFor(name) {
   // the store needs a media type, or a direct link downloads instead of playing.
   if (name.endsWith('.mp4')) return 'video/mp4';
   if (name.endsWith('.webm')) return 'video/webm';
+  if (name.endsWith('.mp3')) return 'audio/mpeg';
+  if (name.endsWith('.flac')) return 'audio/flac';
+  if (name.endsWith('.wav')) return 'audio/wav';
   if (/\.jpe?g$/.test(name)) return 'image/jpeg';
   if (name.endsWith('.png')) return 'image/png';
   if (name.endsWith('.vtt')) return 'text/vtt; charset=utf-8';
@@ -554,8 +557,13 @@ export default {
       return serveR2Set(request, env, segs);
     }
     let baseOverride = null;
+    let releasePrefix = null;
     if (segs.length >= 2 && PATH_UPSTREAMS[segs[0]]) {
       baseOverride = PATH_UPSTREAMS[segs[0]];
+      releasePrefix = segs[0];
+    } else if (segs.length === 2 && /^[A-Za-z0-9._-]+$/.test(segs[0]) &&
+               !['share', 'shop', 'customer', 'blobs'].includes(segs[0])) {
+      releasePrefix = segs[0];
     }
     const name = segs.pop() || '';
     if (!ALLOWED.test(name) && !CHUNKED[name] && !WHOLE.has(name)) {
@@ -572,6 +580,28 @@ export default {
     // entries answer only when their upstream IS the requested release.
     const fromR2 = baseOverride ? null : await serveFromR2(request, env, name);
     if (fromR2) return fromR2;
+    // Release-namespaced R2 mirror (`releases/<tag>/<name>`): safe for prefixed
+    // routes because each release lives under its own prefix, and checked BEFORE
+    // GitHub so mirrored weights survive GitHub outages with zero stitching.
+    if (releasePrefix) {
+      const fromR2Rel = await serveFromR2(request, env, `releases/${releasePrefix}/${name}`);
+      if (fromR2Rel) return fromR2Rel;
+    } else {
+      if (CHUNKED[name] && CHUNKED[name].upstream) {
+        const mRel = /\/releases\/download\/([^/]+)\/$/.exec(CHUNKED[name].upstream);
+        if (mRel) {
+          const fromR2Chunked = await serveFromR2(request, env, `releases/${mRel[1]}/${name}`);
+          if (fromR2Chunked) return fromR2Chunked;
+        }
+      }
+      for (const base of UPSTREAMS) {
+        const mRel = /\/releases\/download\/([^/]+)\/$/.exec(base);
+        if (mRel) {
+          const fromR2Up = await serveFromR2(request, env, `releases/${mRel[1]}/${name}`);
+          if (fromR2Up) return fromR2Up;
+        }
+      }
+    }
     // Virtual chunked asset (>2 GiB source, split at upload).
     if (CHUNKED[name] && (!baseOverride || CHUNKED[name].upstream === baseOverride)) {
       return serveChunked(request, CHUNKED[name], name);
