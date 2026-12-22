@@ -8,7 +8,7 @@ version = "0.8.0"
 description = "Aither World Artifact — deliberately chunk artifacts into GitHub release assets and fetch them back byte-verified. The productized aitherkvcache mirror lane."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = { text = "LicenseRef-MITNC-1.0" }
 
 # The core (split/plan/upload/verify/fetch) is stdlib-only. PyYAML is needed
 # only for the spec-shaped commands (serve-spec, backup-catalog); the package
