@@ -89,6 +89,14 @@ function contentTypeFor(name) {
   return 'application/octet-stream';
 }
 
+function cacheControlFor(name) {
+  const leaf = String(name || '').split('/').pop() || '';
+  if (/\.(iso|img|raw\.gz)$/i.test(leaf) && !/20\d{2}[._-]\d{2}[._-]\d{2}/.test(leaf)) {
+    return 'public, max-age=300, must-revalidate';
+  }
+  return 'public, max-age=31536000, immutable';
+}
+
 // Parse a single-range HTTP `Range` header. Multi-range not supported (GGUF
 // loaders never ask for it). Returns absolute {start,end} or null on malformation.
 function parseRange(header, totalSize) {
@@ -129,7 +137,7 @@ async function serveChunked(request, spec, name) {
   headers.set('Accept-Ranges', 'bytes');
   headers.set('Content-Type', contentTypeFor(name));
   headers.set('Content-Length', String(contentLength));
-  headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+  headers.set('Cache-Control', cacheControlFor(name));
   if (hasRange) headers.set('Content-Range', `bytes ${start}-${end}/${totalSize}`);
   const status = hasRange ? 206 : 200;
   if (request.method === 'HEAD') return new Response(null, { status, headers });
@@ -358,7 +366,7 @@ function serveResumable(url, upstream, span, name) {
   const length = span.end - span.start + 1;
   const headers = new Headers(upstream.headers);
   for (const [k, v] of Object.entries(cors)) headers.set(k, v);
-  headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+  headers.set('Cache-Control', cacheControlFor(name));
   // GitHub releases answer octet-stream for EVERYTHING, including .js —
   // `import()` refuses that MIME (measured 2026-08-26). The upstream
   // headers are copied for Content-Range/ETag, but the TYPE is always ours.
@@ -479,7 +487,7 @@ async function serveFromR2(request, env, name) {
   const headers = new Headers(cors);
   headers.set('Accept-Ranges', 'bytes');
   headers.set('Content-Type', contentTypeFor(name));
-  headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+  headers.set('Cache-Control', cacheControlFor(name));
   // So a probe can tell WHICH lane answered without guessing from timing.
   headers.set('x-weight-source', 'r2');
 
@@ -635,7 +643,7 @@ export default {
         }
         const headers = new Headers(upstream.headers);
         for (const [k, v] of Object.entries(cors)) headers.set(k, v);
-        headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+        headers.set('Cache-Control', cacheControlFor(name));
         headers.set('Content-Type', contentTypeFor(name));
         return new Response(null, { status: upstream.status, headers });
       }
@@ -699,7 +707,7 @@ export default {
         });
         const headers = new Headers(upstream.headers);
         for (const [k, v] of Object.entries(cors)) headers.set(k, v);
-        headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+        headers.set('Cache-Control', cacheControlFor(name));
         // GitHub releases answer octet-stream for EVERYTHING, including .js —
         // `import()` refuses that MIME (measured 2026-08-26). The upstream
         // headers are copied for Content-Length/Range, but the TYPE is always ours.
