@@ -154,17 +154,43 @@ try {
                 for p in manifest["parts"]:
                     (dir / p["name"]).unlink(missing_ok=True)
             return out_path
-    with open(out_path, "wb") as dst:
+    import tempfile  # noqa: PLC0415
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_str = tempfile.mkstemp(dir=str(out_path.parent), prefix=f".{out_path.name}.stitch-")
+    tmp = Path(tmp_str)
+    whole_hash = hashlib.sha256()
+    written = 0
+    try:
+        with os.fdopen(fd, "wb") as dst:
+            for p in manifest["parts"]:
+                src_p = dir / p["name"]
+                with open(src_p, "rb") as src:
+                    while True:
+                        chunk = src.read(hashes.BUFFER)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        whole_hash.update(chunk)
+                        written += len(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        if manifest.get("total") is not None and written != int(manifest["total"]):
+            raise ValueError(
+                f"stitched {written} bytes, manifest says {manifest['total']}"
+            )
+        if manifest.get("sha256") and whole_hash.hexdigest() != str(manifest["sha256"]).lower():
+            raise ValueError(
+                f"stitched sha256 {whole_hash.hexdigest()[:16]}… != "
+                f"{str(manifest['sha256'])[:16]}…"
+            )
+        os.replace(tmp, out_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    if remove_parts:
         for p in manifest["parts"]:
-            src_p = dir / p["name"]
-            with open(src_p, "rb") as src:
-                while True:
-                    chunk = src.read(hashes.BUFFER)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
-            if remove_parts:
-                src_p.unlink(missing_ok=True)
+            (dir / p["name"]).unlink(missing_ok=True)
     return out_path
 
 

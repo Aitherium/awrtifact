@@ -44,6 +44,8 @@ def split_file(
     out.mkdir(parents=True, exist_ok=True)
 
     total = src.stat().st_size
+    if total <= 0:
+        raise ValueError(f"cannot split empty (0-byte) file: {src}")
     dual = hashes.DualHasher()
     parts: list[dict] = []
     idx = 0

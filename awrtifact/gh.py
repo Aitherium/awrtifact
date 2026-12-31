@@ -214,6 +214,21 @@ def create_release(repo: str, release: str, title: str, notes: str) -> None:
         raise GhError(f"gh release create {release}: {proc.stderr.strip()}")
 
 
+def delete_release(repo: str, release: str, *, cleanup_tag: bool = True) -> bool:
+    """Delete a release (and optionally its git tag). Returns True if deleted."""
+    if _api():
+        return _wrap(ghapi.delete_release, repo, release, cleanup_tag=cleanup_tag)
+    args = ["release", "delete", release, "--repo", repo, "--yes"]
+    if cleanup_tag:
+        args.append("--cleanup-tag")
+    proc = _run(args)
+    if proc.returncode != 0:
+        if "release not found" in (proc.stderr or "").lower():
+            return False
+        raise GhError(f"gh release delete {release}: {proc.stderr.strip()}")
+    return True
+
+
 def upload(repo: str, release: str, path: str) -> None:
     """Upload one asset with --clobber (idempotent re-upload)."""
     refuse_pack_on_public_mirror(repo, release, path)
@@ -354,6 +369,26 @@ def repo_create(repo: str, public: bool) -> None:
     )
     if proc.returncode != 0:
         raise GhError(f"gh repo create {repo}: {proc.stderr.strip()}")
+
+
+def get_file(repo: str, path: str) -> str | None:
+    """Read one text file via the contents API, or None when absent (404)."""
+    if _api():
+        got = _wrap(ghapi.get_file, repo, path)
+        return None if got is None else got["content"].decode("utf-8")
+    proc = _run(
+        [
+            "api",
+            f"repos/{repo}/contents/{path}",
+            "-H",
+            "Accept: application/vnd.github.raw",
+        ]
+    )
+    if proc.returncode == 0:
+        return proc.stdout
+    if "404" in proc.stderr or "Not Found" in proc.stderr:
+        return None
+    raise GhError(f"gh api contents/{path}: {proc.stderr.strip()}")
 
 
 def put_file(repo: str, path: str, content: str, message: str | None = None) -> str:

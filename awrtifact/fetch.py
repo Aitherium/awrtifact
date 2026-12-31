@@ -99,8 +99,28 @@ def _load_lock(path: Path) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
+def _check_bare_name(name: str) -> str:
+    if (not isinstance(name, str) or not name or "/" in name or "\\" in name
+            or "\x00" in name or name in (".", "..") or name.startswith(".")):
+        raise ValueError(f"unsafe artifact filename: {name!r}")
+    return name
+
+
 def _save_lock(path: Path, lock: dict) -> None:
-    path.write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    import tempfile  # noqa: PLC0415
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(lock, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def _sha256(path: Path) -> str:
@@ -128,6 +148,7 @@ def fetch(
     Returns {"path", "bytes", "sha256", "status"} where status is one of
     fetched / verified / up-to-date / sha-mismatch.
     """
+    _check_bare_name(name)
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     # `url` may be the store BASE (ends with "/") or the asset's full URL. The README
@@ -210,10 +231,16 @@ def fetch_manifest_direct(
       4. Track verified parts in `<name>.parts-done.json` so interrupted runs
          resume at part granularity.
     """
+    if not isinstance(manifest, dict) or not manifest.get("parts"):
+        raise ValueError("manifest must be a dict with non-empty parts")
+    name = _check_bare_name(str(manifest.get("name", "")))
+    parts = manifest["parts"]
+    for part in parts:
+        _check_bare_name(str(part.get("name", "")))
+        if isinstance(part.get("size"), bool) or int(part.get("size", 0)) <= 0:
+            raise ValueError(f"invalid part size in manifest: {part!r}")
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    name = manifest["name"]
-    parts = manifest["parts"]
     dest = dest_dir / name
     state_path = dest_dir / f"{name}.parts-done.json"
     lock_path = Path(lockfile) if lockfile else dest_dir / "awrtifact.lock.json"

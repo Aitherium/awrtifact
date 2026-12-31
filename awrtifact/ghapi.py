@@ -126,12 +126,18 @@ def _stream_to(resp, dest: str) -> int:
 
 def _download_stream(url: str, dest: str) -> int:
     """GET `url` into `dest` in 1 MiB blocks. The bearer goes ONLY to a GitHub
-    API host; a redirect to storage is followed without it."""
+    API host over HTTPS; a redirect to storage is followed over HTTPS without it."""
     opener = urllib.request.build_opener(_NoRedirect)
     headers = _auth_headers("application/octet-stream")
     location = url
     for _ in range(5):
-        host = urllib.parse.urlsplit(location).hostname or ""
+        parsed = urllib.parse.urlsplit(location)
+        scheme = (parsed.scheme or "").lower()
+        if scheme != "https":
+            raise GhApiError(
+                0, f"refusing non-HTTPS download URL scheme {scheme!r}"
+            )
+        host = parsed.hostname or ""
         hdrs = dict(headers) if host in _ASSET_HOSTS else {"User-Agent": _USER_AGENT}
         req = urllib.request.Request(location, method="GET", headers=hdrs)
         try:
@@ -232,6 +238,24 @@ def create_release(repo: str, release: str, title: str, notes: str) -> None:
     body = json.dumps({"tag_name": release, "name": title, "body": notes,
                        "draft": False, "prerelease": False}).encode("utf-8")
     _request("POST", f"{API}/repos/{repo}/releases", body)
+
+
+def delete_release(repo: str, release: str, *, cleanup_tag: bool = True) -> bool:
+    """Delete a release (and optionally its git tag). Returns True if deleted, False if absent."""
+    rel = _release(repo, release)
+    if rel is None:
+        return False
+    _request("DELETE", f"{API}/repos/{repo}/releases/{rel['id']}")
+    if cleanup_tag:
+        try:
+            _request(
+                "DELETE",
+                f"{API}/repos/{repo}/git/refs/tags/{urllib.parse.quote(release)}",
+            )
+        except GhApiError as exc:
+            if exc.status not in (404, 422):
+                raise
+    return True
 
 
 def upload(repo: str, release: str, path: str) -> None:
