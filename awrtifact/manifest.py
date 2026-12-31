@@ -19,6 +19,8 @@ a repaired manifest would describe bytes that do not exist.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 # GitHub's hard per-asset cap. Defaults stay at 1.9 GB for slack.
@@ -26,10 +28,15 @@ GITHUB_ASSET_CAP = 2 * 1024 * 1024 * 1024
 DEFAULT_PART_SIZE = 1900000000
 
 REQUIRED = {"name", "total", "sha256", "part_size", "parts"}
+_HEX = frozenset("0123456789abcdefABCDEF")
 
 
 def _die(msg: str, code: int = 2) -> None:
     raise ValueError(msg)
+
+
+def _is_sha256(val: object) -> bool:
+    return isinstance(val, str) and len(val) == 64 and all(c in _HEX for c in val)
 
 
 def validate(data: dict) -> dict:
@@ -38,15 +45,17 @@ def validate(data: dict) -> dict:
     if missing:
         _die(f"manifest missing fields: {sorted(missing)}")
     name: str = data["name"]
-    if not isinstance(name, str) or "/" in name or "\\" in name:
+    if (not isinstance(name, str) or not name or "/" in name or "\\" in name
+            or "\x00" in name or name in (".", "..") or name.startswith(".")):
         _die(f"manifest name must be a bare filename: {name!r}")
     total: int = data["total"]
     part_size: int = data["part_size"]
-    if not isinstance(total, int) or total <= 0:
+    if isinstance(total, bool) or not isinstance(total, int) or total <= 0:
         _die(f"manifest total must be a positive int: {total!r}")
-    if not isinstance(part_size, int) or part_size > GITHUB_ASSET_CAP:
-        _die(f"manifest part_size must be <= {GITHUB_ASSET_CAP}: {part_size!r}")
-    if not isinstance(data["sha256"], str) or len(data["sha256"]) != 64:
+    if (isinstance(part_size, bool) or not isinstance(part_size, int)
+            or part_size <= 0 or part_size > GITHUB_ASSET_CAP):
+        _die(f"manifest part_size must be in (0, {GITHUB_ASSET_CAP}]: {part_size!r}")
+    if not _is_sha256(data["sha256"]):
         _die("manifest sha256 must be a 64-hex whole-file digest")
     parts = data["parts"]
     if not isinstance(parts, list) or not parts:
@@ -54,6 +63,8 @@ def validate(data: dict) -> dict:
     seen_names: set[str] = set()
     total_seen = 0
     for idx, part in enumerate(parts):
+        if not isinstance(part, dict):
+            _die(f"part {idx} must be an object")
         pname: str = part.get("name", "")
         psize: int = part.get("size", 0)
         psha: str = part.get("sha256", "")
@@ -62,9 +73,10 @@ def validate(data: dict) -> dict:
         if pname in seen_names:
             _die(f"duplicate part name: {pname}")
         seen_names.add(pname)
-        if not isinstance(psize, int) or psize <= 0 or psize > GITHUB_ASSET_CAP:
+        if (isinstance(psize, bool) or not isinstance(psize, int)
+                or psize <= 0 or psize > GITHUB_ASSET_CAP):
             _die(f"part {pname} size invalid: {psize!r}")
-        if not isinstance(psha, str) or len(psha) != 64:
+        if not _is_sha256(psha):
             _die(f"part {pname} sha256 must be 64 hex")
         total_seen += psize
     if total_seen != total:
@@ -83,9 +95,19 @@ def load(path: Path) -> dict:
 
 
 def write(data: dict, path: Path) -> None:
-    Path(path).write_text(
-        json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def derive_parts(name: str, total: int, part_size: int) -> list[dict]:

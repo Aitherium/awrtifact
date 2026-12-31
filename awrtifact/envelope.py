@@ -115,8 +115,14 @@ def decrypt_part(key: bytes, iv_hex: str, cipher: bytes) -> bytes:
     from cryptography.exceptions import InvalidTag  # noqa: PLC0415
 
     try:
-        return aesgcm(key).decrypt(bytes.fromhex(iv_hex), cipher, None)
-    except InvalidTag as exc:
+        iv = bytes.fromhex(iv_hex)
+    except (TypeError, ValueError) as exc:
+        raise EnvelopeError("decryption failed: malformed iv hex") from exc
+    if len(iv) != IV_BYTES:
+        raise EnvelopeError(f"decryption failed: iv must be {IV_BYTES} bytes")
+    try:
+        return aesgcm(key).decrypt(iv, cipher, None)
+    except (InvalidTag, ValueError) as exc:
         raise EnvelopeError("decryption failed: wrong passphrase or corrupted part") from exc
 
 
@@ -140,6 +146,7 @@ def encrypt_files(
     way the mod writes it.
     """
     check_passphrase(passphrase)
+    _check_asset_name(name)
     if part_size <= 0 or part_size > PART_SIZE:
         raise EnvelopeError(f"part_size must be in (0, {PART_SIZE}]")
     out_dir = Path(out_dir)
@@ -188,6 +195,10 @@ def validate_manifest(manifest: dict) -> dict:
         raise EnvelopeError(f"unsupported kdf {manifest['kdf']!r}")
     if manifest["version"] != VERSION:
         raise EnvelopeError(f"unsupported manifest version {manifest['version']!r}")
+    iters = manifest["iterations"]
+    if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
+        raise EnvelopeError(f"invalid kdf iterations {iters!r}")
+    _check_asset_name(manifest["name"])
     stated = manifest.get("manifest_sha256")
     if stated is not None and stated != manifest_digest(manifest):
         raise EnvelopeError("backup manifest failed its manifest_sha256")
@@ -244,7 +255,7 @@ def part_names(manifest: dict) -> Iterable[str]:
 
 
 def _check_asset_name(name: str) -> None:
-    # Asset names become local paths on restore: no separators, no dot-dirs.
+    # Asset names become local paths on restore: no separators, no dot-dirs, no NUL.
     if (not isinstance(name, str) or not name or "/" in name or "\\" in name
-            or name in (".", "..") or name.startswith(".")):
+            or "\x00" in name or name in (".", "..") or name.startswith(".")):
         raise EnvelopeError(f"unsafe asset name in backup manifest: {name!r}")

@@ -156,16 +156,36 @@ def fetch_set(data: dict, dest: Path, *, only: list[str] | None = None,
               "bytes": 0, "files": 0, "dest": str(dest)}
     wanted = set(only or [])
     home = release
+    dest_resolved = dest.resolve()
     for f in data["files"]:
         if wanted and f["path"] not in wanted:
             continue
         release = f.get("from_release") or home  # a linked file lives in an earlier release
         report["files"] += 1
-        out = dest / Path(*f["path"].split("/"))
-        if ".." in f["path"].split("/") or out.resolve().parent != out.parent.resolve() \
-                or not str(out.resolve()).startswith(str(dest.resolve())):
+        raw_rel = str(f["path"])
+        segs = raw_rel.split("/")
+        if (not raw_rel or raw_rel.startswith("/") or "\\" in raw_rel
+                or "\x00" in raw_rel or any(s in ("", ".", "..") or ":" in s for s in segs)):
             report["failed"].append((f["path"], "path escapes destination"))
             continue
+        out = dest / Path(*segs)
+        out_resolved = out.resolve()
+        if (out_resolved == dest_resolved
+                or not out_resolved.is_relative_to(dest_resolved)
+                or out_resolved.parent != out.parent.resolve()):
+            report["failed"].append((f["path"], "path escapes destination"))
+            continue
+        if f["parts"]:
+            bad_part = next(
+                (p["name"] for p in f["parts"]
+                 if not isinstance(p.get("name"), str) or not p["name"]
+                 or "/" in p["name"] or "\\" in p["name"] or "\x00" in p["name"]
+                 or p["name"] in (".", "..") or p["name"].startswith(".")),
+                None,
+            )
+            if bad_part is not None:
+                report["failed"].append((f["path"], f"unsafe part name {bad_part!r}"))
+                continue
         out.parent.mkdir(parents=True, exist_ok=True)
         if out.is_file() and out.stat().st_size == f["size"] and f.get("sha256") \
                 and _sha256_of(out) == f["sha256"]:
@@ -177,19 +197,26 @@ def fetch_set(data: dict, dest: Path, *, only: list[str] | None = None,
                 out.write_bytes(b"")
             elif f["parts"]:
                 tmp = out.with_name(out.name + ".partial")
-                with open(tmp, "wb") as sink:
-                    for p in f["parts"]:
-                        part_path = out.parent / p["name"]
-                        downloader(release_asset_url(repo, release, p["name"]),
-                                   part_path, p["size"])
-                        with open(part_path, "rb") as src:
-                            while True:
-                                chunk = src.read(_CHUNK)
-                                if not chunk:
-                                    break
-                                sink.write(chunk)
-                        part_path.unlink()
-                tmp.replace(out)
+                cur_part: Path | None = None
+                try:
+                    with open(tmp, "wb") as sink:
+                        for p in f["parts"]:
+                            cur_part = out.parent / p["name"]
+                            downloader(release_asset_url(repo, release, p["name"]),
+                                       cur_part, p["size"])
+                            with open(cur_part, "rb") as src:
+                                while True:
+                                    chunk = src.read(_CHUNK)
+                                    if not chunk:
+                                        break
+                                    sink.write(chunk)
+                            cur_part.unlink(missing_ok=True)
+                            cur_part = None
+                    tmp.replace(out)
+                finally:
+                    tmp.unlink(missing_ok=True)
+                    if cur_part is not None:
+                        cur_part.unlink(missing_ok=True)
             else:
                 downloader(release_asset_url(repo, release, f["asset"]), out, f["size"])
         except (fetch_mod.FetchError, OSError) as exc:
@@ -198,6 +225,7 @@ def fetch_set(data: dict, dest: Path, *, only: list[str] | None = None,
         got = out.stat().st_size
         if got != f["size"]:
             report["failed"].append((f["path"], f"size {got} != {f['size']}"))
+            out.unlink(missing_ok=True)
             continue
         if f.get("sha256"):
             have = _sha256_of(out)

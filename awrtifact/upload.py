@@ -62,12 +62,12 @@ def upload_manifest(
     uploaded: list[str] = []
     failed: list[str] = []
 
-    def _one(idx: int) -> None:
+    def _one(idx: int) -> str:
         part = manifest["parts"][idx]
         part_path = dir / part["name"]
         _check_local(part_path, part)
         gh.upload(repo, release, str(part_path))
-        uploaded.append(part["name"])
+        return part["name"]
 
     if parallel > 1 and len(todo) > 1:
         with concurrent.futures.ThreadPoolExecutor(
@@ -76,34 +76,43 @@ def upload_manifest(
             futures = {pool.submit(_one, idx): idx for idx in todo}
             for fut in concurrent.futures.as_completed(futures):
                 try:
-                    fut.result()
+                    uploaded.append(fut.result())
                 except Exception as exc:  # noqa: BLE001 — report per part
                     failed.append(f"{manifest['parts'][futures[fut]]['name']}: {exc}")
     else:
         for idx in todo:
             try:
-                _one(idx)
+                uploaded.append(_one(idx))
             except Exception as exc:  # noqa: BLE001 — report per part
                 failed.append(f"{manifest['parts'][idx]['name']}: {exc}")
 
-    # The manifest asset — the release's self-description. Missing-only like
-    # the parts, so a re-run after a mid-flight failure just lands it. The
-    # RELEASE asset is named <artifact>.manifest.json, so the file is copied
-    # to that name locally first (gh's `file#name` rename syntax was removed
-    # by gh 2.83 — measured 2026-08-27, the asset landed under the source
-    # basename and had to be deleted); the asset is the same bytes as the
-    # manifest.json split wrote.
-    manifest_asset = f"{manifest['name']}.manifest.json"
-    manifest_asset_local = dir / manifest_asset
-    manifest_asset_local.write_bytes((dir / "manifest.json").read_bytes())
-    manifest_state = "present"
-    present = gh.asset_sizes(repo, release)
-    if present.get(manifest_asset) != manifest_asset_local.stat().st_size:
-        try:
-            gh.upload(repo, release, str(manifest_asset_local))
-            manifest_state = "uploaded"
-        except Exception as exc:  # noqa: BLE001 — same per-asset reporting
-            failed.append(f"{manifest_asset}: {exc}")
+    # The manifest asset — the release's self-description, uploaded LAST and
+    # ONLY when every part succeeded so a partial upload never publishes a
+    # manifest claiming the release is complete. Missing-only like the parts,
+    # so a re-run after a mid-flight failure just lands it. The RELEASE asset
+    # is named <artifact>.manifest.json, so the file is written to that name
+    # locally first (gh's `file#name` rename syntax was removed by gh 2.83).
+    manifest_state = "skipped"
+    if not failed:
+        manifest_asset = f"{manifest['name']}.manifest.json"
+        manifest_asset_local = dir / manifest_asset
+        src_manifest = dir / "manifest.json"
+        if src_manifest.is_file():
+            manifest_bytes = src_manifest.read_bytes()
+        else:
+            import json as _json  # noqa: PLC0415
+            manifest_bytes = (
+                _json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+        manifest_asset_local.write_bytes(manifest_bytes)
+        manifest_state = "present"
+        present = gh.asset_sizes(repo, release)
+        if present.get(manifest_asset) != manifest_asset_local.stat().st_size:
+            try:
+                gh.upload(repo, release, str(manifest_asset_local))
+                manifest_state = "uploaded"
+            except Exception as exc:  # noqa: BLE001 — same per-asset reporting
+                failed.append(f"{manifest_asset}: {exc}")
 
     return {
         "uploaded": uploaded,
